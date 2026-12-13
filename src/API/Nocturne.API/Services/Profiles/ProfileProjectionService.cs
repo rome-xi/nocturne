@@ -1,5 +1,6 @@
 using Nocturne.API.Services.Profiles.Resolvers;
 using Nocturne.API.Services.V4;
+using Nocturne.Core.Contracts.Multitenancy;
 using Nocturne.Core.Contracts.Profiles;
 using Nocturne.Core.Contracts.V4.Repositories;
 using Nocturne.Core.Models;
@@ -31,6 +32,7 @@ public class ProfileProjectionService : IProfileProjectionService
     private readonly ISensitivityScheduleRepository _sensitivityRepo;
     private readonly ITargetRangeScheduleRepository _targetRangeRepo;
     private readonly IRemoteControlRegistrationRepository _registrations;
+    private readonly ITenantAccessor _tenant;
 
     public ProfileProjectionService(
         ITherapySettingsRepository therapyRepo,
@@ -38,7 +40,8 @@ public class ProfileProjectionService : IProfileProjectionService
         ICarbRatioScheduleRepository carbRatioRepo,
         ISensitivityScheduleRepository sensitivityRepo,
         ITargetRangeScheduleRepository targetRangeRepo,
-        IRemoteControlRegistrationRepository registrations)
+        IRemoteControlRegistrationRepository registrations,
+        ITenantAccessor tenant)
     {
         _therapyRepo = therapyRepo;
         _basalRepo = basalRepo;
@@ -46,6 +49,7 @@ public class ProfileProjectionService : IProfileProjectionService
         _sensitivityRepo = sensitivityRepo;
         _targetRangeRepo = targetRangeRepo;
         _registrations = registrations;
+        _tenant = tenant;
     }
 
     /// <inheritdoc />
@@ -400,6 +404,42 @@ public class ProfileProjectionService : IProfileProjectionService
             .Where(t => t.CorrelationId is null));
 
         return owners;
+    }
+
+    /// <inheritdoc />
+    /// <remarks>
+    /// NIGHTSCOUT-COMPAT: Nightscout holds a profile only as an uploaded document, so a tenant with schedules
+    /// and none is a state it cannot be in. The document is assembled from the schedules the therapy resolvers
+    /// read for it (the <see cref="ProfileStoreTimeline"/> implicit default store) through
+    /// <see cref="AssembleDocument"/>, as a settings row holding no value of its own, and nothing is stored.
+    /// Its id is derived from the tenant, and it is stamped by the newest of the schedules.
+    /// </remarks>
+    public async Task<Profile?> GetProjectedProfileAsync(CancellationToken ct = default)
+    {
+        if (await _therapyRepo.GetNewestDocumentIdAsync(ct) is not null)
+            return null;
+
+        var settings = new TherapySettings { ProfileName = ProfileStoreTimeline.ImplicitDefault };
+        var schedules = await PageSchedulesForAsync([settings], ct);
+        var found = new IV4Record?[]
+            {
+                schedules.Basal.GetValueOrDefault(settings),
+                schedules.CarbRatio.GetValueOrDefault(settings),
+                schedules.Sensitivity.GetValueOrDefault(settings),
+                schedules.TargetRange.GetValueOrDefault(settings),
+            }
+            .OfType<IV4Record>()
+            .ToList();
+        if (found.Count == 0)
+            return null;
+
+        settings.LegacyId = MongoObjectId.Coerce($"profile-projection:{_tenant.TenantId}");
+        settings.Timestamp = found.Max(r => r.Timestamp);
+        settings.CreatedAt = found.Min(r => r.CreatedAt);
+        settings.Dia = 0;
+
+        var timeline = ProfileStoreTimeline.From([StoreRow(settings)]);
+        return AssembleDocument([settings], [], schedules, timeline, remoteControl: null);
     }
 
     /// <inheritdoc />
